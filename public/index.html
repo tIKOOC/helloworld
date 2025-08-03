@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Hey Viso Wake Word</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      max-width: 800px;
+      margin: 50px auto;
+      padding: 20px;
+      text-align: center;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: white;
+      min-height: 100vh;
+    }
+    
+    #status {
+      background: rgba(255,255,255,0.1);
+      padding: 20px;
+      border-radius: 10px;
+      margin: 20px 0;
+      border: 2px solid rgba(255,255,255,0.2);
+    }
+    
+    .debug {
+      background: rgba(0,0,0,0.3);
+      padding: 15px;
+      border-radius: 8px;
+      margin: 10px 0;
+      font-family: monospace;
+      font-size: 14px;
+      text-align: left;
+      max-height: 200px;
+      overflow-y: auto;
+    }
+    
+    .success { color: #4CAF50; }
+    .error { color: #f44336; }
+    .warning { color: #ff9800; }
+    .info { color: #2196F3; }
+  </style>
+  
+  <!-- Load Porcupine dependencies - Updated to v3.x -->
+  <script src="https://cdn.jsdelivr.net/npm/@picovoice/web-voice-processor@4.0.8/dist/iife/index.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@picovoice/porcupine-web@3.0.2/dist/iife/index.js"></script>
+</head>
+<body>
+  <h1 id="status">🔄 Loading Porcupine...</h1>
+  <div id="debug" class="debug"></div>
+
+  <script>
+    const statusEl = document.getElementById("status");
+    const debugEl = document.getElementById("debug");
+    
+    function log(message, type = 'info') {
+      console.log(message);
+      const timestamp = new Date().toLocaleTimeString();
+      const className = type;
+      debugEl.innerHTML += `<div class="${className}">[${timestamp}] ${message}</div>`;
+      debugEl.scrollTop = debugEl.scrollHeight;
+    }
+
+    // Wait for both scripts to load
+    window.addEventListener('load', async () => {
+      log("🔄 Page loaded, checking Porcupine availability...", 'info');
+      
+      // Check if Porcupine is available
+      if (typeof PorcupineWeb === "undefined" && typeof Porcupine === "undefined") {
+        log("❌ Porcupine not found. Checking what's available...", 'error');
+        console.log("Available globals:", Object.keys(window).filter(key => key.toLowerCase().includes('porcupine')));
+        statusEl.textContent = "❌ Porcupine load failed";
+        return;
+      }
+
+      log("✅ Porcupine scripts loaded successfully", 'success');
+      
+      const accessKey = "a+AEFobyubx3dlrFl8w2fuyMhVcxEGhDbbJ9kbozEMMJmrYuZuKfSg==";
+      const pcmQueue = [];
+      let porcupine;
+      let socket;
+      let audioPacketCount = 0;
+
+      // For Porcupine Web 3.x, use direct Porcupine.create()
+      try {
+        log("🔄 Initializing Porcupine...", 'info');
+        
+        porcupine = await PorcupineWeb.Porcupine.create(
+          accessKey,
+          [
+            {
+              label: "hey viso",
+              publicPath: "/hey-viso_en_wasm_v3_0_0.ppn"
+            }
+          ],
+          (keywordIndex) => {
+            log("🎉 WAKE WORD DETECTED: Hey Viso!", 'success');
+            statusEl.textContent = "🎉 Wake Word Detected!";
+            alert("🎉 Wake word detected: Hey Viso");
+            
+            // Reset status after 3 seconds
+            setTimeout(() => {
+              statusEl.textContent = "🎤 Say 'Hey Viso' into ESP32 mic";
+            }, 3000);
+          },
+          {
+            publicPath: "/porcupine_params.pv"
+          }
+        );
+
+        log(`✅ Porcupine initialized (frame length: ${porcupine.frameLength})`, 'success');
+        statusEl.textContent = "🎤 Say 'Hey Viso' into ESP32 mic";
+        
+        startWebSocket();
+        detectLoop();
+        
+      } catch (err) {
+        log(`❌ Porcupine init failed: ${err.message}`, 'error');
+        statusEl.textContent = "❌ Error loading Porcupine";
+        console.error("Full error:", err);
+        
+        // Log more details about the error
+        if (err && err.message) {
+          if (err.message.includes("404")) {
+            log("💡 Check if .ppn and .pv files are in the /public folder", 'warning');
+          }
+          if (err.message.includes("access key")) {
+            log("💡 Check if your Picovoice access key is valid", 'warning');
+          }
+        }
+      }
+
+      function startWebSocket() {
+        // Use port 8765 to match your ESP32 server
+        const wsUrl = `ws://${location.hostname}:8765/browser`;
+        log(`🔄 Connecting to WebSocket: ${wsUrl}`, 'info');
+        
+        socket = new WebSocket(wsUrl);
+        socket.binaryType = "arraybuffer";
+
+        socket.onopen = () => {
+          log("✅ WebSocket connected", 'success');
+          socket.send("browser");
+        };
+
+        socket.onmessage = (event) => {
+          const pcm = new Int16Array(event.data);
+          pcmQueue.push(...pcm);
+          
+          audioPacketCount++;
+          if (audioPacketCount % 50 === 0) {
+            log(`📊 Received ${audioPacketCount} audio packets (${pcm.length} samples each)`, 'info');
+          }
+        };
+
+        socket.onclose = (event) => {
+          log(`❌ WebSocket closed (code: ${event.code})`, 'error');
+          statusEl.textContent = "❌ Connection lost";
+          
+          setTimeout(() => {
+            log("🔄 Attempting to reconnect...", 'warning');
+            startWebSocket();
+          }, 3000);
+        };
+
+        socket.onerror = (error) => {
+          log(`🚨 WebSocket error: ${error}`, 'error');
+        };
+      }
+
+      function detectLoop() {
+        if (porcupine && pcmQueue.length >= porcupine.frameLength) {
+          const frame = pcmQueue.splice(0, porcupine.frameLength);
+          
+          // Ensure frame is valid Int16Array of correct length
+          if (frame && frame.length === porcupine.frameLength) {
+            try {
+              const frameArray = new Int16Array(frame);
+              const result = porcupine.process(frameArray);
+              
+              // Log detection activity (optional)
+              if (result >= 0) {
+                log(`🎯 Wake word detected! Index: ${result}`, 'success');
+              }
+            } catch (err) {
+              log(`⚠️ Porcupine process error: ${err.message}`, 'warning');
+              // Clear queue on error to prevent backing up
+              pcmQueue.length = 0;
+            }
+          } else {
+            log(`⚠️ Invalid frame size: ${frame ? frame.length : 'null'}, expected: ${porcupine.frameLength}`, 'warning');
+          }
+        }
+        requestAnimationFrame(detectLoop);
+      }
+    });
+  </script>
+</body>
+</html>
